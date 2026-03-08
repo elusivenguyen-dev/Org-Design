@@ -208,6 +208,94 @@ export function ensurePathInEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return { ...env, PATH: defaultPathForPlatform() };
 }
 
+function getWindowsExecutableExtensions(env: NodeJS.ProcessEnv): string[] {
+  const raw = env.PATHEXT ?? env.Pathext ?? ".EXE;.CMD;.BAT;.COM";
+  const parsed = raw
+    .split(";")
+    .map((ext) => ext.trim())
+    .filter(Boolean)
+    .map((ext) => (ext.startsWith(".") ? ext.toLowerCase() : `.${ext.toLowerCase()}`));
+  return parsed.length > 0 ? parsed : [".exe", ".cmd", ".bat", ".com"];
+}
+
+function getResolvableCommandCandidates(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const hasPathSeparator = command.includes("/") || command.includes("\\");
+  const basePaths = (() => {
+    if (hasPathSeparator) {
+      return [path.isAbsolute(command) ? command : path.resolve(cwd, command)];
+    }
+    const pathValue = env.PATH ?? env.Path ?? "";
+    const delimiter = process.platform === "win32" ? ";" : ":";
+    return pathValue
+      .split(delimiter)
+      .filter(Boolean)
+      .map((dir) => path.join(dir, command));
+  })();
+
+  if (process.platform !== "win32") {
+    return basePaths;
+  }
+
+  const ext = path.extname(command).toLowerCase();
+  const suffixes = ext ? [""] : ["", ...getWindowsExecutableExtensions(env)];
+  return [...new Set(basePaths.flatMap((base) => suffixes.map((suffix) => `${base}${suffix}`)))];
+}
+
+async function resolveCommandExecutable(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  for (const candidate of getResolvableCommandCandidates(command, cwd, env)) {
+    try {
+      await fs.access(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // keep scanning candidates
+    }
+  }
+
+  throw new Error(`Command not found in PATH: "${command}"`);
+}
+
+function isWindowsBatchScript(commandPath: string): boolean {
+  if (process.platform !== "win32") return false;
+  const ext = path.extname(commandPath).toLowerCase();
+  return ext === ".cmd" || ext === ".bat";
+}
+
+function escapeForCmd(arg: string): string {
+  // Escape CMD metacharacters: & | < > ^ ( ) %
+  return arg.replace(/[&|<>^()%]/g, "^$&");
+}
+
+async function getSpawnPlan(
+  command: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ command: string; args: string[]; shell: boolean }> {
+  if (process.platform !== "win32") {
+    return { command, args, shell: false };
+  }
+
+  const resolvedCommand = await resolveCommandExecutable(command, cwd, env);
+  if (!isWindowsBatchScript(resolvedCommand)) {
+    return { command: resolvedCommand, args, shell: false };
+  }
+
+  const commandProcessor = env.ComSpec ?? env.COMSPEC ?? "cmd.exe";
+  return {
+    command: commandProcessor,
+    args: ["/d", "/s", "/c", resolvedCommand, ...args.map(escapeForCmd)],
+    shell: false,
+  };
+}
+
 export async function ensureAbsoluteDirectory(
   cwd: string,
   opts: { createIfMissing?: boolean } = {},
@@ -246,13 +334,16 @@ export async function ensureAbsoluteDirectory(
 }
 
 export async function ensureCommandResolvable(command: string, cwd: string, env: NodeJS.ProcessEnv) {
-  const resolved = await resolveCommandPath(command, cwd, env);
-  if (resolved) return;
-  if (command.includes("/") || command.includes("\\")) {
-    const absolute = path.isAbsolute(command) ? command : path.resolve(cwd, command);
-    throw new Error(`Command is not executable: "${command}" (resolved: "${absolute}")`);
+  const hasPathSeparator = command.includes("/") || command.includes("\\");
+  try {
+    await resolveCommandExecutable(command, cwd, env);
+  } catch {
+    if (hasPathSeparator) {
+      const absolute = path.isAbsolute(command) ? command : path.resolve(cwd, command);
+      throw new Error(`Command is not executable: "${command}" (resolved: "${absolute}")`);
+    }
+    throw new Error(`Command not found in PATH: "${command}"`);
   }
-  throw new Error(`Command not found in PATH: "${command}"`);
 }
 
 export async function runChildProcess(
@@ -270,22 +361,29 @@ export async function runChildProcess(
   },
 ): Promise<RunProcessResult> {
   const onLogError = opts.onLogError ?? ((err, id, msg) => console.warn({ err, runId: id }, msg));
+  const mergedEnv = ensurePathInEnv({ ...process.env, ...opts.env });
+  let spawnPlan: { command: string; args: string[]; shell: boolean };
+  try {
+    spawnPlan = await getSpawnPlan(command, args, opts.cwd, mergedEnv);
+  } catch {
+    const pathValue = mergedEnv.PATH ?? mergedEnv.Path ?? "";
+    throw new Error(
+      `Failed to start command "${command}" in "${opts.cwd}". Verify adapter command, working directory, and PATH (${pathValue}).`,
+    );
+  }
 
   return new Promise<RunProcessResult>((resolve, reject) => {
-    const mergedEnv = ensurePathInEnv({ ...process.env, ...opts.env });
-    void resolveSpawnTarget(command, args, opts.cwd, mergedEnv)
-      .then((target) => {
-        const child = spawn(target.command, target.args, {
-          cwd: opts.cwd,
-          env: mergedEnv,
-          shell: false,
-          stdio: [opts.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
-        }) as ChildProcessWithEvents;
+    const child = spawn(spawnPlan.command, spawnPlan.args, {
+      cwd: opts.cwd,
+      env: mergedEnv,
+      shell: spawnPlan.shell,
+      stdio: [opts.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
+    }) as ChildProcessWithEvents;
 
-        if (opts.stdin != null && child.stdin) {
-          child.stdin.write(opts.stdin);
-          child.stdin.end();
-        }
+    if (opts.stdin != null && child.stdin) {
+      child.stdin.write(opts.stdin);
+      child.stdin.end();
+    }
 
         runningProcesses.set(runId, { child, graceSec: opts.graceSec });
 

@@ -54,6 +54,7 @@ type AdapterType =
   | "opencode_local"
   | "pi_local"
   | "cursor"
+  | "copilot_cli"
   | "process"
   | "http"
   | "openclaw_gateway";
@@ -98,6 +99,7 @@ export function OnboardingWizard() {
   const [forceUnsetAnthropicApiKey, setForceUnsetAnthropicApiKey] =
     useState(false);
   const [unsetAnthropicLoading, setUnsetAnthropicLoading] = useState(false);
+  const [pendingClaudeModelInit, setPendingClaudeModelInit] = useState(true);
 
   // Step 3
   const [taskTitle, setTaskTitle] = useState("Create your CEO HEARTBEAT.md");
@@ -165,7 +167,7 @@ export function OnboardingWizard() {
     enabled: Boolean(createdCompanyId) && onboardingOpen && step === 2
   });
   const isLocalAdapter =
-    adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "opencode_local" || adapterType === "cursor";
+    adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "opencode_local" || adapterType === "pi_local" || adapterType === "cursor" || adapterType === "copilot_cli";
   const effectiveAdapterCommand =
     command.trim() ||
     (adapterType === "codex_local"
@@ -174,7 +176,9 @@ export function OnboardingWizard() {
         ? "agent"
         : adapterType === "opencode_local"
           ? "opencode"
-          : "claude");
+          : adapterType === "copilot_cli"
+            ? "copilot"
+            : "claude");
 
   useEffect(() => {
     if (step !== 2) return;
@@ -227,6 +231,27 @@ export function OnboardingWizard() {
         entries: [...entries].sort((a, b) => a.id.localeCompare(b.id)),
       }));
   }, [filteredModels, adapterType]);
+
+  useEffect(() => {
+    if (adapterType === "claude_local") {
+      setPendingClaudeModelInit(!model.trim());
+      return;
+    }
+    setPendingClaudeModelInit(false);
+  }, [adapterType]);
+
+  useEffect(() => {
+    if (!pendingClaudeModelInit) return;
+    if (adapterType !== "claude_local") return;
+    if (model.trim()) {
+      setPendingClaudeModelInit(false);
+      return;
+    }
+    const nextModel = adapterModels?.[0]?.id?.trim() ?? "";
+    if (!nextModel) return;
+    setModel(nextModel);
+    setPendingClaudeModelInit(false);
+  }, [adapterModels, adapterType, model, pendingClaudeModelInit]);
 
   function reset() {
     setStep(1);
@@ -684,6 +709,12 @@ export function OnboardingWizard() {
                           label: "Cursor",
                           icon: MousePointer2,
                           desc: "Local Cursor agent"
+                        },
+                        {
+                          value: "copilot_cli" as const,
+                          label: "GitHub Copilot",
+                          icon: Bot,
+                          desc: "Local GitHub Copilot agent"
                         }
                       ].map((opt) => (
                         <button
@@ -712,7 +743,12 @@ export function OnboardingWizard() {
                               }
                               return;
                             }
-                            setModel("");
+                            if (nextType === "claude_local") {
+                              setPendingClaudeModelInit(true);
+                            }
+                            if (nextType !== "opencode_local") {
+                              setModel("");
+                            }
                           }}
                         >
                           {opt.recommended && (
@@ -738,7 +774,8 @@ export function OnboardingWizard() {
                     adapterType === "codex_local" ||
                     adapterType === "opencode_local" ||
                     adapterType === "pi_local" ||
-                    adapterType === "cursor") && (
+                    adapterType === "cursor" ||
+                    adapterType === "copilot_cli") && (
                     <div className="space-y-3">
                       <div>
                         <div className="flex items-center gap-1.5 mb-1">

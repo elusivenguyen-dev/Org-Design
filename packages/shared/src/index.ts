@@ -88,6 +88,7 @@ export type {
   CostEvent,
   CostSummary,
   CostByAgent,
+  CostByRuntime,
   HeartbeatRun,
   HeartbeatRunEvent,
   AgentRuntimeState,
@@ -96,6 +97,11 @@ export type {
   LiveEvent,
   DashboardSummary,
   ActivityEvent,
+  InstanceSettingsResponse,
+  InstanceSettingsMetrics,
+  InstanceSettingsStorageEnvOverrides,
+  UpdateInstanceStorageAuthSettings,
+  UpdateInstanceAgentAuthSettings,
   SidebarBadges,
   CompanyMembership,
   PrincipalPermissionGrant,
@@ -204,6 +210,7 @@ export {
   claimJoinRequestApiKeySchema,
   updateMemberPermissionsSchema,
   updateUserCompanyAccessSchema,
+  updateInstanceSettingsSchema,
   type CreateCostEvent,
   type UpdateBudget,
   type CreateAssetImageMetadata,
@@ -214,6 +221,7 @@ export {
   type ClaimJoinRequestApiKey,
   type UpdateMemberPermissions,
   type UpdateUserCompanyAccess,
+  type UpdateInstanceSettings,
   portabilityIncludeSchema,
   portabilitySecretRequirementSchema,
   portabilityCompanyManifestEntrySchema,
@@ -232,6 +240,14 @@ export {
 } from "./validators/index.js";
 
 export { API_PREFIX, API } from "./api.js";
+export {
+  classifyStderrLine,
+  accumulateStderrStats,
+  BENIGN_STDERR_PATTERNS,
+  type StderrLineClass,
+  type StderrStats,
+} from "./utils/stderr-classifier.js";
+export { calculateTokenCostCents, getModelPricing } from "./pricing/models.js";
 export { normalizeAgentUrlKey, deriveAgentUrlKey, isUuidLike } from "./agent-url-key.js";
 export { deriveProjectUrlKey, normalizeProjectUrlKey } from "./project-url-key.js";
 export {
@@ -253,9 +269,15 @@ export {
   authConfigSchema,
   secretsConfigSchema,
   storageConfigSchema,
+  storageAuthConfigSchema,
   storageLocalDiskConfigSchema,
   storageS3ConfigSchema,
   secretsLocalEncryptedConfigSchema,
+  heartbeatSchedulerConfigSchema,
+  agentRuntimeConfigSchema,
+  runtimeConfigSchema,
+  agentAuthProfileConfigSchema,
+  agentAuthConfigSchema,
   type PaperclipConfig,
   type LlmConfig,
   type DatabaseBackupConfig,
@@ -264,9 +286,15 @@ export {
   type ServerConfig,
   type AuthConfig,
   type StorageConfig,
+  type StorageAuthConfig,
   type StorageLocalDiskConfig,
   type StorageS3Config,
   type SecretsConfig,
   type SecretsLocalEncryptedConfig,
+  type HeartbeatSchedulerConfig,
+  type AgentRuntimeConfig,
+  type RuntimeConfig,
+  type AgentAuthProfileConfig,
+  type AgentAuthConfig,
   type ConfigMeta,
 } from "./config-schema.js";

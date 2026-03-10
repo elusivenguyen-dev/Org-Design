@@ -1,8 +1,12 @@
 FROM node:lts-trixie-slim AS base
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl git \
+  && apt-get install -y --no-install-recommends ca-certificates curl git locales \
+  && sed -i '/^# *en_US.UTF-8 UTF-8/s/^# *//' /etc/locale.gen \
+  && locale-gen en_US.UTF-8 \
   && rm -rf /var/lib/apt/lists/*
 RUN corepack enable
+ENV LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8
 
 FROM base AS deps
 WORKDIR /app
@@ -33,7 +37,15 @@ RUN test -f server/dist/index.js || (echo "ERROR: server build output missing" &
 FROM base AS production
 WORKDIR /app
 COPY --chown=node:node --from=build /app /app
-RUN npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai \
+RUN arch="$(dpkg --print-architecture)" \
+  && codex_vendor_bin='' \
+  && case "$arch" in \
+    amd64) codex_pkg='@openai/codex@linux-x64'; codex_vendor_bin='/usr/local/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex/codex' ;; \
+    arm64) codex_pkg='@openai/codex@linux-arm64'; codex_vendor_bin='/usr/local/lib/node_modules/@openai/codex/vendor/aarch64-unknown-linux-musl/codex/codex' ;; \
+    *) codex_pkg='@openai/codex@latest' ;; \
+  esac \
+  && npm install --global --omit=dev @anthropic-ai/claude-code@latest "$codex_pkg" opencode-ai \
+  && if [ -n "$codex_vendor_bin" ] && [ -f "$codex_vendor_bin" ]; then ln -sf "$codex_vendor_bin" /usr/local/bin/codex; fi \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
 
@@ -42,11 +54,14 @@ ENV NODE_ENV=production \
   HOST=0.0.0.0 \
   PORT=3100 \
   SERVE_UI=true \
+  PAPERCLIP_IN_CONTAINER=true \
   PAPERCLIP_HOME=/paperclip \
   PAPERCLIP_INSTANCE_ID=default \
   PAPERCLIP_CONFIG=/paperclip/instances/default/config.json \
   PAPERCLIP_DEPLOYMENT_MODE=authenticated \
   PAPERCLIP_DEPLOYMENT_EXPOSURE=private
+
+USER node
 
 VOLUME ["/paperclip"]
 EXPOSE 3100

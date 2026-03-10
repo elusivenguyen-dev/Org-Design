@@ -9,7 +9,6 @@ import {
   agentWakeupRequests,
   heartbeatRunEvents,
   heartbeatRuns,
-  costEvents,
   issues,
   projectWorkspaces,
 } from "@paperclipai/db";
@@ -21,8 +20,13 @@ import { getServerAdapter, runningProcesses } from "../adapters/index.js";
 import type { AdapterExecutionResult, AdapterInvocationMeta, AdapterSessionCodec } from "../adapters/index.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { parseObject, asBoolean, asNumber, appendWithCap, MAX_EXCERPT_BYTES } from "../adapters/utils.js";
+import { costService } from "./costs.js";
+import { calculateTokenCostCents, accumulateStderrStats, type StderrStats } from "@paperclipai/shared";
+import { evaluateCircuitBreaker, tripCircuitBreaker } from "./circuit-breaker.js";
+import { isPaperclipWorktree, gitRepoRoot, removeGitWorktree, pruneGitWorktrees } from "@paperclipai/adapter-utils/git-worktree";
 import { secretService } from "./secrets.js";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
+import { applyInstanceAgentRuntimeAuth } from "./instance-agent-auth.js";
 
 const MAX_LIVE_LOG_CHUNK_BYTES = 8 * 1024;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = 1;
@@ -797,11 +801,17 @@ export function heartbeatService(db: Db) {
     const runtimeConfig = parseObject(agent.runtimeConfig);
     const heartbeat = parseObject(runtimeConfig.heartbeat);
 
+    // sessionMaxAgeSec: max age of a saved task session before it is considered
+    // stale and discarded. 0 means never expire by age (default). Agents with
+    // long idle periods benefit from a value like 86400 (24 h).
+    const sessionMaxAgeSec = Math.max(0, asNumber(heartbeat.sessionMaxAgeSec, 0));
+
     return {
       enabled: asBoolean(heartbeat.enabled, true),
       intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
       wakeOnDemand: asBoolean(heartbeat.wakeOnDemand ?? heartbeat.wakeOnAssignment ?? heartbeat.wakeOnOnDemand ?? heartbeat.wakeOnAutomation, true),
       maxConcurrentRuns: normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
+      sessionMaxAgeSec,
     };
   }
 
@@ -891,6 +901,18 @@ export function heartbeatService(db: Db) {
           outcome,
         },
       });
+
+      // Evaluate circuit breaker after status is finalized
+      if (updated.status !== "paused" && updated.status !== "terminated") {
+        try {
+          const cbResult = await evaluateCircuitBreaker(db, agentId, outcome);
+          if (cbResult.tripped) {
+            await tripCircuitBreaker(db, agentId, cbResult);
+          }
+        } catch (err) {
+          logger.error({ err, agentId }, "circuit breaker evaluation failed");
+        }
+      }
     }
   }
 
@@ -977,26 +999,26 @@ export function heartbeatService(db: Db) {
       .where(eq(agentRuntimeState.agentId, agent.id));
 
     if (additionalCostCents > 0 || hasTokenUsage) {
-      await db.insert(costEvents).values({
-        companyId: agent.companyId,
+      const modelCostCents = calculateTokenCostCents(
+        result.model,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+      );
+      const costs = costService(db);
+      await costs.createEvent(agent.companyId, {
         agentId: agent.id,
+        runId: run.id,
+        adapterType: agent.adapterType ?? "unknown",
+        billingType: result.billingType ?? "unknown",
         provider: result.provider ?? "unknown",
         model: result.model ?? "unknown",
         inputTokens,
         outputTokens,
         costCents: additionalCostCents,
+        calculatedCostCents: modelCostCents !== null && modelCostCents > 0 ? modelCostCents : null,
         occurredAt: new Date(),
       });
-    }
-
-    if (additionalCostCents > 0) {
-      await db
-        .update(agents)
-        .set({
-          spentMonthlyCents: sql`${agents.spentMonthlyCents} + ${additionalCostCents}`,
-          updatedAt: new Date(),
-        })
-        .where(eq(agents.id, agent.id));
     }
   }
 
@@ -1068,6 +1090,46 @@ export function heartbeatService(db: Db) {
     const taskKey = deriveTaskKey(context, null);
     const sessionCodec = getAdapterSessionCodec(agent.adapterType);
     const issueId = readNonEmptyString(context.issueId);
+
+    // Phase 4 pre-flight guard: for bare timer wakes with no issue context, skip the
+    // adapter subprocess entirely if the agent has no actionable work assigned.
+    // Avoids spawning a CLI process (and burning tokens) when there is nothing to do.
+    const preflightWakeSource = readNonEmptyString(context.wakeSource);
+    if (!issueId && preflightWakeSource === "timer") {
+      const activeIssueCount = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, agent.companyId),
+            eq(issues.assigneeAgentId, agent.id),
+            inArray(issues.status, ["todo", "in_progress", "in_review", "blocked"]),
+          ),
+        )
+        .then((rows) => rows[0]?.count ?? 0);
+      if (activeIssueCount === 0) {
+        logger.info(
+          { companyId: agent.companyId, agentId: agent.id, runId: run.id },
+          "pre-flight: no active assigned issues for timer wake — skipping adapter invocation",
+        );
+        const skippedRun = await setRunStatus(run.id, "succeeded", {
+          finishedAt: new Date(),
+          resultJson: { skipped: true, reason: "no_actionable_work" },
+        });
+        await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: new Date() });
+        if (skippedRun) {
+          await appendRunEvent(skippedRun, 1, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "info",
+            message: "pre-flight: no active assigned issues — adapter invocation skipped",
+          });
+          await releaseIssueExecutionAndPromote(skippedRun);
+        }
+        return;
+      }
+    }
+
     const issueAssigneeConfig = issueId
       ? await db
           .select({
@@ -1089,7 +1151,29 @@ export function heartbeatService(db: Db) {
       : null;
     const resetTaskSession = shouldResetTaskSessionForWake(context);
     const sessionResetReason = describeSessionResetReason(context);
-    const taskSessionForRun = resetTaskSession ? null : taskSession;
+
+    // Phase 3: expire stale task sessions that exceed the configured age threshold.
+    const policy = parseHeartbeatPolicy(agent);
+    const sessionAgeExpired =
+      !resetTaskSession &&
+      taskSession !== null &&
+      policy.sessionMaxAgeSec > 0 &&
+      taskSession.updatedAt !== null &&
+      (Date.now() - new Date(taskSession.updatedAt).getTime()) / 1000 > policy.sessionMaxAgeSec;
+    if (sessionAgeExpired && taskSession) {
+      logger.info(
+        {
+          companyId: agent.companyId,
+          agentId: agent.id,
+          runId: run.id,
+          taskKey,
+          sessionMaxAgeSec: policy.sessionMaxAgeSec,
+          sessionAgeMs: Date.now() - new Date(taskSession.updatedAt).getTime(),
+        },
+        "Phase 3: task session exceeded max age — starting fresh",
+      );
+    }
+    const taskSessionForRun = resetTaskSession || sessionAgeExpired ? null : taskSession;
     const previousSessionParams = normalizeSessionParams(
       sessionCodec.deserialize(taskSessionForRun?.sessionParamsJson ?? null),
     );
@@ -1146,6 +1230,7 @@ export function heartbeatService(db: Db) {
     let handle: RunLogHandle | null = null;
     let stdoutExcerpt = "";
     let stderrExcerpt = "";
+    let stderrStats: StderrStats = { benignCount: 0, errorCount: 0, totalCount: 0 };
 
     try {
       const startedAt = run.startedAt ?? new Date();
@@ -1205,7 +1290,10 @@ export function heartbeatService(db: Db) {
 
       const onLog = async (stream: "stdout" | "stderr", chunk: string) => {
         if (stream === "stdout") stdoutExcerpt = appendExcerpt(stdoutExcerpt, chunk);
-        if (stream === "stderr") stderrExcerpt = appendExcerpt(stderrExcerpt, chunk);
+        if (stream === "stderr") {
+          stderrExcerpt = appendExcerpt(stderrExcerpt, chunk);
+          stderrStats = accumulateStderrStats(chunk, stderrStats);
+        }
 
         if (handle) {
           await runLogStore.append(handle, {
@@ -1244,6 +1332,7 @@ export function heartbeatService(db: Db) {
         agent.companyId,
         mergedConfig,
       );
+      const effectiveResolvedConfig = applyInstanceAgentRuntimeAuth(agent.adapterType, resolvedConfig);
       const onAdapterMeta = async (meta: AdapterInvocationMeta) => {
         if (meta.env && secretKeys.size > 0) {
           for (const key of secretKeys) {
@@ -1278,7 +1367,7 @@ export function heartbeatService(db: Db) {
         runId: run.id,
         agent,
         runtime: runtimeForAdapter,
-        config: resolvedConfig,
+        config: effectiveResolvedConfig,
         context,
         onLog,
         onMeta: onAdapterMeta,
@@ -1368,6 +1457,7 @@ export function heartbeatService(db: Db) {
           payload: {
             status,
             exitCode: adapterResult.exitCode,
+            stderrStats: stderrStats.totalCount > 0 ? stderrStats : undefined,
           },
         });
         await releaseIssueExecutionAndPromote(finalizedRun);
@@ -1383,6 +1473,26 @@ export function heartbeatService(db: Db) {
               taskKey,
               adapterType: agent.adapterType,
             });
+            // Clean up worktree when session is explicitly cleared
+            const prevCwd = readNonEmptyString(previousSessionParams?.cwd);
+            if (adapterResult.clearSession && prevCwd && isPaperclipWorktree(prevCwd)) {
+              try {
+                // Use git to resolve the main repo root from within the worktree.
+                // path.dirname heuristics are fragile; `git rev-parse --git-common-dir`
+                // reliably returns the main repo's .git directory.
+                const repoRoot = await gitRepoRoot(prevCwd);
+                await removeGitWorktree({
+                  repoCwd: repoRoot,
+                  worktreePath: prevCwd,
+                  onLog: async (_stream, msg) => {
+                    logger.info({ runId, agentId: agent.id }, msg.trim());
+                  },
+                });
+                await pruneGitWorktrees(repoRoot);
+              } catch (wtErr) {
+                logger.warn({ err: wtErr, runId }, "failed to clean up worktree after session clear");
+              }
+            }
           } else {
             await upsertTaskSession({
               companyId: agent.companyId,
@@ -1432,6 +1542,7 @@ export function heartbeatService(db: Db) {
           stream: "system",
           level: "error",
           message,
+          payload: stderrStats.totalCount > 0 ? { stderrStats } : undefined,
         });
         await releaseIssueExecutionAndPromote(failedRun);
 

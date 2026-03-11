@@ -6,6 +6,7 @@ import type { Db } from "@paperclipai/db";
 import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
+import { logger } from "./middleware/logger.js";
 import { actorMiddleware } from "./middleware/auth.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
 import { privateHostnameGuard, resolvePrivateHostnameAllowSet } from "./middleware/private-hostname-guard.js";
@@ -25,6 +26,22 @@ import { llmRoutes } from "./routes/llms.js";
 import { assetRoutes } from "./routes/assets.js";
 import { accessRoutes } from "./routes/access.js";
 import { applyUiBranding } from "./ui-branding.js";
+import { pluginRoutes } from "./routes/plugins.js";
+import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
+import { DEFAULT_LOCAL_PLUGIN_DIR, pluginLoader } from "./services/plugin-loader.js";
+import { createPluginWorkerManager } from "./services/plugin-worker-manager.js";
+import { createPluginJobScheduler } from "./services/plugin-job-scheduler.js";
+import { pluginJobStore } from "./services/plugin-job-store.js";
+import { createPluginToolDispatcher } from "./services/plugin-tool-dispatcher.js";
+import { pluginLifecycleManager } from "./services/plugin-lifecycle.js";
+import { createPluginJobCoordinator } from "./services/plugin-job-coordinator.js";
+import { buildHostServices, flushPluginLogBuffer } from "./services/plugin-host-services.js";
+import { createPluginEventBus } from "./services/plugin-event-bus.js";
+import { subscribeDomainEvents, publishGlobalLiveEvent } from "./services/index.js";
+import { createPluginDevWatcher } from "./services/plugin-dev-watcher.js";
+import { createPluginHostServiceCleanup } from "./services/plugin-host-service-cleanup.js";
+import { pluginRegistryService } from "./services/plugin-registry.js";
+import { createHostClientHandlers } from "@paperclipai/plugin-sdk";
 import type { BetterAuthSessionResult } from "./auth/better-auth.js";
 
 type UiMode = "none" | "static" | "vite-dev";
@@ -41,13 +58,24 @@ export async function createApp(
     bindHost: string;
     authReady: boolean;
     companyDeletionEnabled: boolean;
+    localPluginDir?: string;
+    instanceId?: string;
+    hostVersion?: string;
     betterAuthHandler?: express.RequestHandler;
     resolveSession?: (req: ExpressRequest) => Promise<BetterAuthSessionResult | null>;
   },
 ) {
   const app = express();
 
-  app.use(express.json());
+  app.use(express.json({
+    verify: (req, _res, buf) => {
+      // Stash the raw request body buffer for webhook signature verification.
+      // Re-serializing parsed JSON (JSON.stringify(req.body)) can produce bytes
+      // that differ from the original payload, breaking HMAC verification for
+      // providers like Stripe, GitHub, and Linear.
+      (req as unknown as { rawBody: Buffer }).rawBody = buf;
+    },
+  }));
   app.use(httpLogger);
   const privateHostnameGateEnabled =
     opts.deploymentMode === "authenticated" && opts.deploymentExposure === "private";
@@ -114,6 +142,117 @@ export async function createApp(
   api.use(activityRoutes(db));
   api.use(dashboardRoutes(db));
   api.use(sidebarBadgeRoutes(db));
+  // ---------------------------------------------------------------------------
+  // Plugin runtime services — job scheduler, worker manager, tool dispatcher
+  // ---------------------------------------------------------------------------
+  // Track host-services dispose callbacks per plugin so we can clean up
+  // leaked session event subscriptions when workers exit.
+  const hostServicesDisposers = new Map<string, () => void>();
+  let hostServiceCleanup: ReturnType<typeof createPluginHostServiceCleanup> | null = null;
+
+  const workerManager = createPluginWorkerManager({
+    onWorkerEvent(event) {
+      publishGlobalLiveEvent({
+        type: event.type,
+        payload: {
+          pluginId: event.pluginId,
+          code: event.code ?? null,
+          signal: event.signal ?? null,
+          willRestart: event.willRestart ?? null,
+        },
+      });
+      hostServiceCleanup?.handleWorkerEvent(event);
+    },
+  });
+  // Registry created early so the event bus can check company availability.
+  const pluginRegistry = pluginRegistryService(db);
+
+  const eventBus = createPluginEventBus({
+    async isPluginEnabledForCompany(pluginKey, companyId) {
+      const plugin = await pluginRegistry.getByKey(pluginKey);
+      if (!plugin) return false;
+      const availability = await pluginRegistry.getCompanyAvailability(companyId, plugin.id);
+      return availability?.available ?? true;
+    },
+  });
+
+  // Bridge core domain events to the plugin event bus. This allows plugins to
+  // react to things like issue creation, agent status changes, etc.
+  const unsubscribeDomainEvents = subscribeDomainEvents((event) => {
+    void eventBus.emit(event).catch((err) => {
+      logger.error({ err, eventType: event.eventType }, "Failed to bridge domain event to plugin bus");
+    });
+  });
+
+  const jobStore = pluginJobStore(db);
+  const lifecycle = pluginLifecycleManager(db, { workerManager });
+  const scheduler = createPluginJobScheduler({
+    db,
+    jobStore,
+    workerManager,
+  });
+  const toolDispatcher = createPluginToolDispatcher({
+    workerManager,
+    lifecycleManager: lifecycle,
+    db,
+  });
+  const jobCoordinator = createPluginJobCoordinator({
+    db,
+    lifecycle,
+    scheduler,
+    jobStore,
+  });
+  hostServiceCleanup = createPluginHostServiceCleanup(lifecycle, hostServicesDisposers);
+
+  // Create the plugin loader with full runtime services
+  const loader = pluginLoader(
+    db,
+    { localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR },
+    {
+      workerManager,
+      eventBus,
+      jobScheduler: scheduler,
+      jobStore,
+      toolDispatcher,
+      lifecycleManager: lifecycle,
+      instanceInfo: {
+        instanceId: opts.instanceId ?? "default",
+        hostVersion: opts.hostVersion ?? "0.0.0",
+      },
+      buildHostHandlers: (pluginId, manifest) => {
+        // Lazy notifyWorker — the worker handle doesn't exist yet at build
+        // time, so we look it up on each call (which only happens after the
+        // worker is running and sending RPC requests).
+        const notifyWorker = (method: string, params: unknown) => {
+          const handle = workerManager.getWorker(pluginId);
+          if (handle) handle.notify(method, params);
+        };
+        const services = buildHostServices(db, pluginId, manifest.id, eventBus, notifyWorker);
+
+        // Clean up leaked session event subscriptions when the worker exits.
+        // The app wires crash, stop, and unload signals to `dispose()`.
+        hostServicesDisposers.set(pluginId, () => services.dispose());
+
+        return createHostClientHandlers({
+          pluginId,
+          capabilities: manifest.capabilities,
+          services,
+        });
+      },
+    },
+  );
+
+  // Mount plugin API routes with all optional deps wired in
+  api.use(
+    pluginRoutes(
+      db,
+      loader,
+      { scheduler, jobStore },     // jobDeps
+      { workerManager },            // webhookDeps
+      { toolDispatcher },           // toolDeps
+      { workerManager },            // bridgeDeps
+    ),
+  );
   api.use(
     accessRoutes(db, {
       deploymentMode: opts.deploymentMode,
@@ -126,6 +265,13 @@ export async function createApp(
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API route not found" });
   });
+
+  // Mount plugin UI static file serving at /_plugins/:pluginId/ui/*
+  // This must come after auth middleware but before the main UI fallback route.
+  // See PLUGIN_SPEC.md §19.0.3 — Bundle Serving
+  app.use(pluginUiStaticRoutes(db, {
+    localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
+  }));
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   if (opts.uiMode === "static") {
@@ -179,5 +325,72 @@ export async function createApp(
 
   app.use(errorHandler);
 
-  return app;
+  // ---------------------------------------------------------------------------
+  // Start plugin runtime services
+  // ---------------------------------------------------------------------------
+  jobCoordinator.start();
+  scheduler.start();
+
+  // Initialize tool dispatcher — loads tools from all ready plugins and
+  // subscribes to lifecycle events for dynamic tool registration/removal.
+  void toolDispatcher.initialize().catch((err) => {
+    logger.error(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Failed to initialize plugin tool dispatcher",
+    );
+  });
+
+  // Dev watcher — watches local-path plugins for file changes and restarts workers
+  const devWatcher = createPluginDevWatcher(
+    lifecycle,
+    async (pluginId) => (await pluginRegistry.getById(pluginId))?.packagePath ?? null,
+  );
+
+  // Load and activate all plugins that are in 'ready' status, then start
+  // watching any local-path plugins for file changes.
+  void loader.loadAll().then((result) => {
+    if (result) {
+      for (const loaded of result.results) {
+        if (loaded.success && loaded.plugin.packagePath) {
+          devWatcher.watch(loaded.plugin.id, loaded.plugin.packagePath);
+        }
+      }
+    }
+  }).catch((err) => {
+    logger.error(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Failed to load ready plugins on startup",
+    );
+  });
+
+  logger.info("Plugin runtime services started (scheduler, worker manager, tool dispatcher, loader)");
+
+  /**
+   * Gracefully shut down plugin runtime services.
+   *
+   * Call this when the server is stopping to:
+   * 1. Stop the job scheduler tick loop
+   * 2. Tear down the tool dispatcher (unsubscribe lifecycle events)
+   * 3. Stop all plugin worker processes (graceful drain → SIGTERM → SIGKILL)
+   */
+  async function shutdownPlugins(): Promise<void> {
+    logger.info("Shutting down plugin runtime services…");
+
+    unsubscribeDomainEvents();
+    devWatcher.close();
+    jobCoordinator.stop();
+    scheduler.stop();
+    toolDispatcher.teardown();
+    await workerManager.stopAll();
+    hostServiceCleanup?.disposeAll();
+    hostServiceCleanup?.teardown();
+    hostServiceCleanup = null;
+
+    // Flush any remaining buffered plugin log entries before exit
+    await flushPluginLogBuffer();
+
+    logger.info("Plugin runtime services stopped");
+  }
+
+  return { app, shutdownPlugins };
 }

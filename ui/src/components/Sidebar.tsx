@@ -21,6 +21,8 @@ import { sidebarBadgesApi } from "../api/sidebarBadges";
 import { heartbeatsApi } from "../api/heartbeats";
 import { queryKeys } from "../lib/queryKeys";
 import { Button } from "@/components/ui/button";
+import { PluginSlotOutlet } from "@/plugins/slots";
+import { PluginLauncherOutlet } from "@/plugins/launchers";
 
 export function Sidebar() {
   const { openNewIssue } = useDialog();
@@ -99,8 +101,46 @@ export function Sidebar() {
           <SidebarNavItem to="/org" label="Org" icon={Network} />
           <SidebarNavItem to="/costs" label="Costs" icon={DollarSign} />
           <SidebarNavItem to="/activity" label="Activity" icon={History} />
-          <SidebarNavItem to="/company/settings" label="Settings" icon={Settings} />
+          <SidebarNavItem to="/company/settings" label="Company Settings" icon={Settings} />
         </SidebarSection>
+
+        {/* Plugin sidebar nav entries — lightweight links/indicators among the nav sections */}
+        <PluginLauncherOutlet
+          placementZones={["sidebar"]}
+          context={{
+            companyId: selectedCompanyId,
+            companyPrefix: selectedCompany?.issuePrefix ?? null,
+          }}
+          className="flex flex-col gap-0.5"
+        />
+        <PluginSlotOutlet
+          slotTypes={["sidebar"]}
+          context={{
+            companyId: selectedCompanyId,
+            companyPrefix: selectedCompany?.issuePrefix ?? null,
+          }}
+          className="flex flex-col gap-0.5"
+        />
+
+        {/* Plugin sidebar panels — richer inline content (widgets, summaries, action panels) */}
+        <div className="space-y-2">
+          <PluginLauncherOutlet
+            placementZones={["sidebarPanel"]}
+            context={{
+              companyId: selectedCompanyId,
+              companyPrefix: selectedCompany?.issuePrefix ?? null,
+            }}
+            className="space-y-2"
+          />
+          <PluginSlotOutlet
+            slotTypes={["sidebarPanel"]}
+            context={{
+              companyId: selectedCompanyId,
+              companyPrefix: selectedCompany?.issuePrefix ?? null,
+            }}
+            className="space-y-2"
+          />
+        </div>
       </nav>
     </aside>
   );
